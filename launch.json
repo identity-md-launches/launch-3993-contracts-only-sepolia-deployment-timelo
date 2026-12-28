@@ -6,5 +6,5 @@
       "constructorArgs": []
     }
   ],
-  "notes": "TimeLockMerkleDropH21 (TLMD21) records one Merkle claim per index for Hour 21 of Secret Santa on Sepolia. Claims open at 2026-12-31T14:00:00Z and close at 2027-01-01T14:00:00Z. The contract mints no tokens and charges no fees. The Merkle root, claim window and owner are fixed in the contract. Only the owner can sweep any native ETH balance at or after expiry."
+  "notes": "TimeLockMerkleDropH21 (TLMD21) records one Merkle claim per index for Hour 21 of Secret Santa on Sepolia. Claims open at 2026-12-31T14:00:00Z (1798725600) and close at 2027-01-01T14:00:00Z (1798812000). The contract mints no tokens, charges no fees, cannot be paused and is not upgradeable. Its constructor takes no arguments: the Merkle root, claim window and owner are constants in the source, and the owner constant is the launch owner 0x293a101c65a367263141e0f354f1c6fcd190cef3, not the factory. A claim needs a non-empty proof that verifies against the root; an empty proof is refused. Only the owner can sweep the native ETH balance, at or after expiry, to an address other than zero or the contract itself."
 }
