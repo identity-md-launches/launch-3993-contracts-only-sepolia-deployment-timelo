@@ -7,13 +7,16 @@ import {DropFixture} from "./utils/DropFixture.sol";
 import {WalletGas} from "./utils/WalletGas.sol";
 
 /// @dev Make the receiver's work visible to WalletGas even if the vault emits its event before paying.
+/// Two fresh storage writes cost more than 40,000 gas, so a fixed allowance on the payment would fail here.
 contract SweepReceiver {
     uint256 public credited;
+    address public payer;
 
     event Credited(address indexed from, uint256 amount, uint256 total);
 
     receive() external payable {
         credited += msg.value;
+        payer = msg.sender;
         emit Credited(msg.sender, msg.value, credited);
     }
 }
@@ -33,6 +36,7 @@ contract TimeLockMerkleDropH21LifecycleTest is DropFixture, WalletGas {
         vm.prank(OWNER);
         shipped.sweepAfterExpiry(to);
         assertEq(recipient.credited(), 1 wei);
+        assertEq(recipient.payer(), address(shipped));
         assertEq(to.balance, 1 wei);
         assertEq(address(shipped).balance, 0);
     }
@@ -95,31 +99,34 @@ contract TimeLockMerkleDropH21LifecycleTest is DropFixture, WalletGas {
     /// @dev Identify the bitmap word through the getter, independent of the guard's storage layout.
     function _bitmapSlot(uint256 index) private returns (bytes32) {
         vm.record();
-        shipped.isClaimed(index);
-        (bytes32[] memory reads,) = vm.accesses(address(shipped));
+        drop.isClaimed(index);
+        (bytes32[] memory reads,) = vm.accesses(address(drop));
         assertEq(reads.length, 1, "expected one bitmap word");
         return reads[0];
     }
 
     /// @dev Use the specified event ABI independently of the contract's event declaration.
-    function _claimAndCheckLog(uint256 index, address caller, uint64 at) private {
+    function _claimAndCheckLog(uint256 index, uint256 leafIndex, uint64 at) private {
+        address caller = claimants[leafIndex];
+        bytes32 leaf = leaves[leafIndex];
+        bytes32[] memory proof = _proof(leafIndex);
         vm.recordLogs();
         vm.prank(caller, OWNER);
-        shipped.claim(index, REAL_ROOT, _emptyProof());
+        drop.claim(index, leaf, proof);
         Vm.Log[] memory logs = vm.getRecordedLogs();
         assertEq(logs.length, 1);
-        assertEq(logs[0].emitter, address(shipped));
+        assertEq(logs[0].emitter, address(drop));
         assertEq(logs[0].topics.length, 4);
         assertEq(logs[0].topics[0], keccak256("DropClaimed(uint8,uint256,address,bytes32,uint64)"));
         assertEq(logs[0].topics[1], bytes32(uint256(21)));
         assertEq(logs[0].topics[2], bytes32(index));
         assertEq(logs[0].topics[3], bytes32(uint256(uint160(caller))));
-        assertEq(logs[0].data, abi.encode(REAL_ROOT, at));
-        assertTrue(shipped.isClaimed(index));
-        _assertRecord(shipped, index, caller, REAL_ROOT, at);
+        assertEq(logs[0].data, abi.encode(leaf, at));
+        assertTrue(drop.isClaimed(index));
+        _assertRecord(drop, index, caller, leaf, at);
     }
 
-    /// @dev The root with an empty path is the known OpenZeppelin verification case on the shipped bytecode.
+    /// @dev Two leaves claimed under any two indexes of one word, at the first and the last second of the window.
     /// forge-config: default.fuzz.runs = 1000
     function testFuzz_packedClaimsAcrossTheWindow(uint248 word, uint8 bit) public {
         uint256 index = uint256(word) * 256 + bit;
@@ -131,29 +138,29 @@ contract TimeLockMerkleDropH21LifecycleTest is DropFixture, WalletGas {
 
         vm.warp(UNLOCK_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH21.NotYetUnlocked.selector);
-        shipped.claim(index, REAL_ROOT, _emptyProof());
-        _assertUnclaimed(shipped, index);
+        drop.claim(index, leaves[0], _proof(0));
+        _assertUnclaimed(drop, index);
 
         vm.warp(UNLOCK_AT);
-        _claimAndCheckLog(index, claimants[0], UNLOCK_AT);
+        _claimAndCheckLog(index, 0, UNLOCK_AT);
         uint256 mask = uint256(1) << bit;
-        assertEq(uint256(vm.load(address(shipped), slot)), mask);
+        assertEq(uint256(vm.load(address(drop), slot)), mask);
 
         vm.warp(EXPIRES_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH21.InvalidProof.selector);
-        shipped.claim(peer, ~REAL_ROOT, _emptyProof());
-        _assertUnclaimed(shipped, peer);
-        _claimAndCheckLog(peer, claimants[1], EXPIRES_AT - 1);
-        assertEq(uint256(vm.load(address(shipped), slot)), mask | (uint256(1) << (bit ^ 128)));
-        _assertUnclaimed(shipped, adjacent);
+        drop.claim(peer, ~leaves[1], _proof(1));
+        _assertUnclaimed(drop, peer);
+        _claimAndCheckLog(peer, 1, EXPIRES_AT - 1);
+        assertEq(uint256(vm.load(address(drop), slot)), mask | (uint256(1) << (bit ^ 128)));
+        _assertUnclaimed(drop, adjacent);
 
         vm.expectRevert(TimeLockMerkleDropH21.AlreadyClaimed.selector);
-        shipped.claim(index, ~REAL_ROOT, _emptyProof());
+        drop.claim(index, ~leaves[0], _emptyProof());
         vm.warp(EXPIRES_AT);
         vm.expectRevert(TimeLockMerkleDropH21.DropExpired.selector);
-        shipped.claim(index, ~REAL_ROOT, _emptyProof());
-        _assertRecord(shipped, index, claimants[0], REAL_ROOT, UNLOCK_AT);
-        _assertRecord(shipped, peer, claimants[1], REAL_ROOT, EXPIRES_AT - 1);
+        drop.claim(index, ~leaves[0], _emptyProof());
+        _assertRecord(drop, index, claimants[0], leaves[0], UNLOCK_AT);
+        _assertRecord(drop, peer, claimants[1], leaves[1], EXPIRES_AT - 1);
     }
 
     function test_lateDeploymentCannotReopenByTruncatingTime() public {

@@ -3,15 +3,19 @@ pragma solidity 0.8.24;
 
 import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH21} from "../src/TimeLockMerkleDropH21.sol";
+import {DropFixture} from "./utils/DropFixture.sol";
 
-/// @dev Model the unmodified vault. Predict payments and the first claim from the inputs, so a valid
-/// call that unexpectedly reverts cannot disappear from the accounting.
+/// @dev Model the vault with the test root installed by the fixture, so there is a real leaf to claim. Predict
+/// payments and the first claim from the inputs, so a valid call that unexpectedly reverts cannot disappear from
+/// the accounting.
 contract H21CustodyHandler is Test {
     TimeLockMerkleDropH21 private immutable vault;
     address private immutable owner;
     bytes32 private immutable root;
     uint64 private immutable unlock;
     uint64 private immutable expiry;
+    bytes32 private immutable leaf;
+    bytes32[] private proof;
 
     address payable[2] public actors;
     uint256[2] public expectedPayout;
@@ -21,12 +25,14 @@ contract H21CustodyHandler is Test {
     bool public unexpectedSuccess;
     bool public unexpectedRevert;
 
-    constructor(TimeLockMerkleDropH21 target) {
+    constructor(TimeLockMerkleDropH21 target, bytes32 leaf_, bytes32[] memory proof_) {
         vault = target;
         owner = target.owner();
         root = target.MERKLE_ROOT();
         unlock = target.UNLOCK_AT();
         expiry = target.EXPIRES_AT();
+        leaf = leaf_;
+        proof = proof_;
         actors[0] = payable(makeAddr("first recipient"));
         actors[1] = payable(makeAddr("second recipient"));
     }
@@ -57,13 +63,14 @@ contract H21CustodyHandler is Test {
     }
 
     function sweep(bool asOwner, uint8 destination) external {
-        uint256 i = destination % 4;
+        uint256 i = destination % 5;
         // The handler has no payable receive function, so it models a refusing recipient.
-        address payable to = i < 2 ? actors[i] : payable(i == 2 ? address(this) : address(0));
+        address payable to = i < 2 ? actors[i] : payable(i == 2 ? address(this) : i == 3 ? address(0) : address(vault));
         bytes4 expectedError;
         if (!asOwner) expectedError = TimeLockMerkleDropH21.NotOwner.selector;
         else if (block.timestamp < expiry) expectedError = TimeLockMerkleDropH21.NotYetExpired.selector;
         else if (to == address(0)) expectedError = TimeLockMerkleDropH21.ZeroRecipient.selector;
+        else if (to == address(vault)) expectedError = TimeLockMerkleDropH21.SelfRecipient.selector;
         else if (outstanding() == 0) expectedError = TimeLockMerkleDropH21.NothingToSweep.selector;
         else if (to == address(this)) expectedError = TimeLockMerkleDropH21.SweepFailed.selector;
         else expectedPayout[i] += outstanding();
@@ -73,9 +80,19 @@ contract H21CustodyHandler is Test {
         _checkOutcome(ok, result, expectedError);
     }
 
-    function claim(bool secondActor, bool valid) external {
+    function claim(bool secondActor, uint8 submission) external {
         // Contend for a single index. Only the first valid in-window submission may change the record.
         address caller = actors[secondActor ? 1 : 0];
+        uint256 kind = submission % 3;
+        bytes32 submitted = leaf;
+        bytes32[] memory path = proof;
+        if (kind == 1) {
+            submitted = ~leaf;
+        } else if (kind == 2) {
+            // The public root verifies with an empty path, but nobody holds it as a leaf.
+            submitted = root;
+            path = new bytes32[](0);
+        }
         bytes4 expectedError;
         if (block.timestamp < unlock) {
             expectedError = TimeLockMerkleDropH21.NotYetUnlocked.selector;
@@ -83,17 +100,16 @@ contract H21CustodyHandler is Test {
             expectedError = TimeLockMerkleDropH21.DropExpired.selector;
         } else if (claimedAt != 0) {
             expectedError = TimeLockMerkleDropH21.AlreadyClaimed.selector;
-        } else if (!valid) {
+        } else if (kind != 0) {
             expectedError = TimeLockMerkleDropH21.InvalidProof.selector;
         } else {
             claimant = caller;
             claimedAt = uint64(block.timestamp);
         }
 
-        bytes32 leaf = valid ? root : ~root;
         vm.prank(caller);
         (bool ok, bytes memory result) =
-            address(vault).call(abi.encodeCall(vault.claim, (type(uint256).max, leaf, new bytes32[](0))));
+            address(vault).call(abi.encodeCall(vault.claim, (type(uint256).max, submitted, path)));
         _checkOutcome(ok, result, expectedError);
     }
 
@@ -108,13 +124,14 @@ contract H21CustodyHandler is Test {
 }
 
 /// forge-config: default.invariant.runs = 256
-contract TimeLockMerkleDropH21CustodyInvariantTest is Test {
+contract TimeLockMerkleDropH21CustodyInvariantTest is DropFixture {
     TimeLockMerkleDropH21 private vault;
     H21CustodyHandler private handler;
 
-    function setUp() public {
-        vault = new TimeLockMerkleDropH21();
-        handler = new H21CustodyHandler(vault);
+    function setUp() public override {
+        super.setUp();
+        vault = drop;
+        handler = new H21CustodyHandler(vault, leaves[0], _proof(0));
         vm.warp(vault.UNLOCK_AT() - 1);
         targetContract(address(handler));
     }
@@ -136,7 +153,7 @@ contract TimeLockMerkleDropH21CustodyInvariantTest is Test {
         bool claimed = handler.claimedAt() != 0;
         assertEq(vault.isClaimed(index), claimed);
         assertEq(caller, handler.claimant());
-        assertEq(leaf, claimed ? vault.MERKLE_ROOT() : bytes32(0));
+        assertEq(leaf, claimed ? leaves[0] : bytes32(0));
         assertEq(at, handler.claimedAt());
         assertEq(vault.totalSupply(), 0);
     }
