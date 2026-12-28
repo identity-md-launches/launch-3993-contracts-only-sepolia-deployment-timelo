@@ -161,29 +161,50 @@ contract TimeLockMerkleDropH21Test is DropFixture {
         drop.claim(0, leaves[0], proof);
     }
 
-    /// @dev The same four boundaries on the unmodified bytecode, with the only proof known for the real root.
+    /// @dev The time gates on the unmodified bytecode. No real leaf is known, so inside the window the public root
+    /// with an empty proof (which `verifyLeaf` accepts) must be refused as `InvalidProof`.
     function test_shipped_claimBoundaries() public {
         bytes32[] memory none = _emptyProof();
+        assertTrue(shipped.verifyLeaf(REAL_ROOT, none));
 
         vm.warp(UNLOCK_AT - 1);
         vm.expectRevert(TimeLockMerkleDropH21.NotYetUnlocked.selector);
         shipped.claim(0, REAL_ROOT, none);
 
         vm.warp(UNLOCK_AT);
-        shipped.claim(0, REAL_ROOT, none);
-        _assertRecord(shipped, 0, address(this), REAL_ROOT, UNLOCK_AT);
-
-        vm.expectRevert(TimeLockMerkleDropH21.AlreadyClaimed.selector);
+        vm.expectRevert(TimeLockMerkleDropH21.InvalidProof.selector);
         shipped.claim(0, REAL_ROOT, none);
 
         vm.warp(EXPIRES_AT - 1);
-        shipped.claim(1, REAL_ROOT, none);
-        _assertRecord(shipped, 1, address(this), REAL_ROOT, EXPIRES_AT - 1);
+        vm.expectRevert(TimeLockMerkleDropH21.InvalidProof.selector);
+        shipped.claim(0, REAL_ROOT, none);
 
         vm.warp(EXPIRES_AT);
         vm.expectRevert(TimeLockMerkleDropH21.DropExpired.selector);
-        shipped.claim(2, REAL_ROOT, none);
-        _assertUnclaimed(shipped, 2);
+        shipped.claim(0, REAL_ROOT, none);
+        _assertUnclaimed(shipped, 0);
+    }
+
+    /// @dev Regression for the index-squatting report: the public root with an empty proof cannot occupy indexes,
+    /// and the real holder of an index can still claim it afterwards.
+    function test_claim_rootWithEmptyProofCannotSquatIndexes() public {
+        address squatter = makeAddr("squatter");
+        vm.warp(UNLOCK_AT);
+        vm.startPrank(squatter);
+        for (uint256 i; i < 256; ++i) {
+            vm.expectRevert(TimeLockMerkleDropH21.InvalidProof.selector);
+            drop.claim(i, testRoot, _emptyProof());
+            vm.expectRevert(TimeLockMerkleDropH21.InvalidProof.selector);
+            shipped.claim(i, REAL_ROOT, _emptyProof());
+        }
+        vm.stopPrank();
+        for (uint256 i; i < 256; ++i) {
+            _assertUnclaimed(drop, i);
+            _assertUnclaimed(shipped, i);
+        }
+
+        _claimAs(claimants[3], 3, 3);
+        _assertRecord(drop, 3, claimants[3], leaves[3], UNLOCK_AT);
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -517,6 +538,17 @@ contract TimeLockMerkleDropH21Test is DropFixture {
         vm.expectRevert(TimeLockMerkleDropH21.ZeroRecipient.selector);
         vm.prank(OWNER);
         shipped.sweepAfterExpiry(payable(address(0)));
+        assertEq(address(shipped).balance, 1 ether);
+    }
+
+    function test_sweep_revertsForSelfRecipient() public {
+        _fund(shipped, 1 ether);
+        vm.warp(EXPIRES_AT);
+        vm.recordLogs();
+        vm.expectRevert(TimeLockMerkleDropH21.SelfRecipient.selector);
+        vm.prank(OWNER);
+        shipped.sweepAfterExpiry(payable(address(shipped)));
+        assertEq(vm.getRecordedLogs().length, 0, "no sweep logged");
         assertEq(address(shipped).balance, 1 ether);
     }
 

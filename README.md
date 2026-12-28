@@ -58,7 +58,13 @@ Checks run in exactly this order, and the first that fails decides the error:
 1. `NotYetUnlocked()` if `block.timestamp < UNLOCK_AT`
 2. `DropExpired()` if `block.timestamp >= EXPIRES_AT`
 3. `AlreadyClaimed()` if `index` is already set in the bitmap
-4. `InvalidProof()` if `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` is false
+4. `InvalidProof()` if `proof` is empty, or if `MerkleProof.verify(proof, MERKLE_ROOT, leaf)` is false
+
+The empty-proof refusal exists because `MerkleProof.verify` with an empty proof accepts exactly
+`leaf == MERKLE_ROOT`, and the root is public: without it anyone could occupy every index without holding a leaf.
+**Assumption:** this hour's tree has at least two leaves, so every real leaf has a non-empty proof. A one-leaf
+tree (leaf equal to the root) could not be claimed. `verifyLeaf` stays exactly as specified and still returns
+true for the root with an empty proof.
 
 On success the bit for `index` is set, `(msg.sender, leaf, uint64(block.timestamp))` is stored and `DropClaimed`
 is emitted. `claim` is not payable and makes no external call. A record is never overwritten or deleted.
@@ -69,6 +75,7 @@ reverts.
 ### `sweepAfterExpiry` rules
 
 Checks in order: `NotOwner()`, `NotYetExpired()` (`block.timestamp < EXPIRES_AT`), `ZeroRecipient()`,
+`SelfRecipient()` (`to` is the contract itself, which would log a sweep that moves nothing),
 `NothingToSweep()` (zero balance), then the transfer, which reverts with `SweepFailed()` if the recipient refuses
 it. The function is `nonReentrant` (OpenZeppelin `ReentrancyGuard`). It can be called again if more ETH arrives
 after a sweep.
@@ -85,14 +92,21 @@ root. They are stated here so nobody relies on more than the contract enforces. 
   leaf was meant for. A proof seen in the public mempool can be copied and submitted first by someone else.
   If that matters, each leaf should commit to its claimant's address (and to the index), and whoever acts on a
   record must check `claimant` and `index` against the leaf's preimage.
-- **Uniqueness is per index, not per leaf.** The same valid leaf can be recorded under several different
-  indexes, and any index (the full `uint256` range) can be used with any valid leaf. A reader who wants "one
-  claim per leaf" must take the earliest `DropClaimed` for that leaf, or require the index the leaf commits to.
+- **Uniqueness is per index, not per leaf, and the index is not authenticated.** The contract does not know
+  the leaf encoding, so it cannot check that `index` (or the caller) is the one a leaf commits to. The same
+  valid leaf can be recorded under several indexes, and any index (the full `uint256` range) can be taken with
+  any valid leaf. Once proofs are published, someone holding a published proof (or an inner node and the rest
+  of its path) can therefore occupy an index that belongs to another leaf, and that index's real holder then
+  gets `AlreadyClaimed`. **Readers must not treat an index as reserved for its leaf:** accept a claim as a valid
+  `(leaf, claimant)` record under whatever index it was stored, check `leaf` against the published leaf set and
+  `claimant` against the leaf's preimage, and use the earliest such `DropClaimed` per leaf. A holder whose
+  intended index was taken can claim the same leaf under any free index. Without published proofs nobody can
+  occupy an index, since an empty proof is refused and any other proof needs tree data.
 - **`MerkleProof.verify` accepts any node of the tree**, not only the leaves the tree was built from: an inner
-  node with the remainder of its path verifies, and so does `MERKLE_ROOT` itself with an empty proof. Inner nodes
+  node with the remainder of its path verifies (and `verifyLeaf` accepts `MERKLE_ROOT` with an empty proof,
+  which `claim` refuses). Inner nodes
   become public as soon as any proof is published. A reader must therefore check a record's `leaf` against the
-  published leaf set. (If the tree has a single leaf, that leaf *is* the root and the empty proof is its
-  legitimate proof, which is why the contract does not reject it.) Double-hashed leaves, as produced by
+  published leaf set. Double-hashed leaves, as produced by
   `@openzeppelin/merkle-tree`, keep an inner node from ever having a meaningful preimage.
 
 ## Owner powers and trust assumptions
@@ -163,7 +177,7 @@ Dependencies are vendored as ordinary files under `lib/` (no submodules), so all
 - `lib/openzeppelin-contracts`: OpenZeppelin Contracts v5.4.0, only the three files the contract uses
   (`utils/ReentrancyGuard.sol`, `utils/cryptography/MerkleProof.sol`, `utils/cryptography/Hashes.sol`).
 
-Tests (60 unit and fuzz tests, plus one stateful suite checking 5 invariants):
+Tests (unit and fuzz tests, plus one stateful suite checking 5 invariants):
 
 - `test/TimeLockMerkleDropH21.t.sol`: unit and `vm.warp` tests. Revert at `UNLOCK_AT - 1`, claims at `UNLOCK_AT`
   and `EXPIRES_AT - 1`, revert at `EXPIRES_AT`, duplicate claims, error precedence, bad proofs (wrong leaf,
@@ -179,8 +193,8 @@ Tests (60 unit and fuzz tests, plus one stateful suite checking 5 invariants):
 
 How the tests reach real proofs: the leaves behind the real `MERKLE_ROOT` are the requester's and are not in
 this repository. The fixture (`test/utils/DropFixture.sol`) therefore deploys the contract twice. `shipped` is
-the bytecode as built, tested with everything that does not need a real leaf, plus the root-with-empty-proof
-case. `drop` is the same runtime bytecode with only the 32 bytes of the root replaced by the root of a
+the bytecode as built, tested with everything that does not need a real leaf, including the refusal of
+the root with an empty proof. `drop` is the same runtime bytecode with only the 32 bytes of the root replaced by the root of a
 seven-leaf test tree, so multi-level proofs run against the shipped logic without a test hook in the production
 contract. No test presents one of the requester's real leaves.
 

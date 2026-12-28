@@ -137,11 +137,12 @@ contract TimeLockMerkleDropH21FuzzTest is DropFixture {
     function testFuzz_shipped_claimWithRealRoot(uint256 timestamp, uint256 index, bytes32 leaf, bytes32[] memory proof)
         public
     {
-        // Nothing the fuzzer can produce verifies against the real root (it has no preimage for it).
-        vm.assume(leaf != REAL_ROOT || proof.length != 0);
+        // Nothing the fuzzer can produce is accepted against the real root: it has no preimage for it, and the one
+        // trivially verifying pair (the root with an empty proof) is refused by `claim`.
+        if (proof.length == 0 && index % 2 == 0) leaf = REAL_ROOT;
         timestamp = bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1);
         vm.warp(timestamp);
-        assertFalse(shipped.verifyLeaf(leaf, proof));
+        assertEq(shipped.verifyLeaf(leaf, proof), leaf == REAL_ROOT && proof.length == 0);
         vm.expectRevert(TimeLockMerkleDropH21.InvalidProof.selector);
         shipped.claim(index, leaf, proof);
         _assertUnclaimed(shipped, index);
@@ -201,5 +202,17 @@ contract TimeLockMerkleDropH21FuzzTest is DropFixture {
         vm.prank(OWNER);
         shipped.sweepAfterExpiry(payable(OWNER));
         assertEq(address(shipped).balance, amount);
+    }
+
+    /// @dev An empty proof never records a claim, whatever the leaf, index, caller or time inside the window.
+    function testFuzz_claim_emptyProofAlwaysReverts(uint256 timestamp, uint256 index, bytes32 leaf, address caller)
+        public
+    {
+        if (uint256(leaf) % 3 == 0) leaf = testRoot;
+        vm.warp(bound(timestamp, UNLOCK_AT, EXPIRES_AT - 1));
+        vm.expectRevert(TimeLockMerkleDropH21.InvalidProof.selector);
+        vm.prank(caller);
+        drop.claim(index, leaf, new bytes32[](0));
+        _assertUnclaimed(drop, index);
     }
 }

@@ -78,7 +78,7 @@ contract TimeLockMerkleDropH21 is ReentrancyGuard {
     error DropExpired();
     /// @notice `index` has already been claimed.
     error AlreadyClaimed();
-    /// @notice `leaf` and `proof` do not verify against `MERKLE_ROOT`.
+    /// @notice `proof` is empty, or `leaf` and `proof` do not verify against `MERKLE_ROOT`.
     error InvalidProof();
     /// @notice The caller is not `OWNER`.
     error NotOwner();
@@ -86,6 +86,8 @@ contract TimeLockMerkleDropH21 is ReentrancyGuard {
     error NotYetExpired();
     /// @notice The sweep recipient is the zero address.
     error ZeroRecipient();
+    /// @notice The sweep recipient is this contract itself.
+    error SelfRecipient();
     /// @notice The contract holds no native ETH.
     error NothingToSweep();
     /// @notice The recipient refused the native ETH transfer.
@@ -105,7 +107,8 @@ contract TimeLockMerkleDropH21 is ReentrancyGuard {
     // ---------------------------------------------------------------------------------------------------------
 
     /// @notice Records a claim of `leaf` under `index` for the caller.
-    /// @dev Checks run in this order: `NotYetUnlocked`, `DropExpired`, `AlreadyClaimed`, `InvalidProof`.
+    /// @dev Checks run in this order: `NotYetUnlocked`, `DropExpired`, `AlreadyClaimed`, `InvalidProof` (empty proof,
+    /// or `MerkleProof.verify` false).
     /// The contract does not know how leaves are encoded, so it cannot tie `index` or the caller to `leaf`:
     /// that binding is the leaf encoding's and the off-chain reader's job (see the README).
     /// @param index Position in the claim bitmap; each index can be claimed once.
@@ -120,6 +123,10 @@ contract TimeLockMerkleDropH21 is ReentrancyGuard {
         uint256 word = _claimedBitmap[wordIndex];
         if (word & mask != 0) revert AlreadyClaimed();
 
+        // An empty proof verifies only `leaf == MERKLE_ROOT`, and the root is public: accepting it would let anyone
+        // occupy any index without holding a leaf. This hour's tree has more than one leaf, so every real leaf
+        // has a non-empty proof.
+        if (proof.length == 0) revert InvalidProof();
         if (!MerkleProof.verify(proof, MERKLE_ROOT, leaf)) revert InvalidProof();
 
         uint64 claimedAt = uint64(block.timestamp);
@@ -140,6 +147,7 @@ contract TimeLockMerkleDropH21 is ReentrancyGuard {
         if (msg.sender != OWNER) revert NotOwner();
         if (block.timestamp < EXPIRES_AT) revert NotYetExpired();
         if (to == address(0)) revert ZeroRecipient();
+        if (to == address(this)) revert SelfRecipient();
 
         uint256 amount = address(this).balance;
         if (amount == 0) revert NothingToSweep();
